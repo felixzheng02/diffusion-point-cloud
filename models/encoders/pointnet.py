@@ -39,11 +39,25 @@ class PointNetEncoder(nn.Module):
         x = torch.max(x, 2, keepdim=True)[0]
         x = x.view(-1, 512)
 
-        m = F.relu(self.fc_bn1_m(self.fc1_m(x)))
-        m = F.relu(self.fc_bn2_m(self.fc2_m(m)))
+        # Avoid BatchNorm on fully-connected layers when batch size is 1 (BN requires >1)
+        m = self.fc1_m(x)
+        if m.shape[0] > 1 and self.training:
+            m = self.fc_bn1_m(m)
+        m = F.relu(m)
+        m = self.fc2_m(m)
+        if m.shape[0] > 1 and self.training:
+            m = self.fc_bn2_m(m)
+        m = F.relu(m)
         m = self.fc3_m(m)
-        v = F.relu(self.fc_bn1_v(self.fc1_v(x)))
-        v = F.relu(self.fc_bn2_v(self.fc2_v(v)))
+
+        v = self.fc1_v(x)
+        if v.shape[0] > 1 and self.training:
+            v = self.fc_bn1_v(v)
+        v = F.relu(v)
+        v = self.fc2_v(v)
+        if v.shape[0] > 1 and self.training:
+            v = self.fc_bn2_v(v)
+        v = F.relu(v)
         v = self.fc3_v(v)
 
         # Returns both mean and logvariance, just ignore the latter in deteministic cases.

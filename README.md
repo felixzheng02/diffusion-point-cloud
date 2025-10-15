@@ -91,12 +91,38 @@ If you have to compute the EMD score or compare our model with others, we strong
 ## Training
 
 ```bash
+# Preprocess RoboCasa PnP pairs into HDF5
+python ../robocasa_wm/prepare_data.py \
+  --input_dir ../collected_data/PnPCounterToCab \
+  --output_file ./data/robocasa_pnp.hdf5 \
+  --targets gripper obj cab
+
 # Train an auto-encoder
 python train_ae.py 
 
 # Train a generator
 python train_gen.py
+
+# Train conditional diffusion on RoboCasa PnP pairs (PointNet encoder)
+python train_conditional.py \
+  --dataset_path ./data/robocasa_pnp.hdf5 \
+  --encoder pointnet --input_dim 4 \
+  --latent_dim 256 --train_batch_size 32 --max_iters 100000
+
+# Train conditional diffusion on RoboCasa PnP pairs (PointCNN encoder)
+python train_conditional.py \
+  --dataset_path ./data/robocasa_pnp.hdf5 \
+  --encoder pointcnn \
+  --latent_dim 256 --train_batch_size 32 --max_iters 100000
+
+# Resume training from a checkpoint
+python train_conditional.py \
+  --dataset_path ./data/robocasa_pnp.hdf5 \
+  --resume ./logs_cond/COND_*/ckpt_step_10000.pt \
+  --max_iters 100000
 ```
+
+**Note:** When resuming, the model architecture, encoder type, and other hyperparameters are loaded from the checkpoint, so you don't need to specify them again (only `--dataset_path`, `--resume`, and training parameters like `--max_iters`).
 
 You may specify the value of arguments. Please find the available arguments in the script. 
 

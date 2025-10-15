@@ -12,6 +12,7 @@ from torch.nn import Sequential as S
 
 
 class Reshape(torch.nn.Module):
+    """Tiny helper module to insert view/reshape ops into ``nn.Sequential`` graphs."""
     def __init__(self, *shape):
         super().__init__()
         self.shape = shape
@@ -27,6 +28,18 @@ class Reshape(torch.nn.Module):
 
 
 class XConv(torch.nn.Module):
+    """PointCNN X-Conv block (simplified, self-contained).
+
+    This layer builds a dynamic k-NN graph on the fly, learns an X-transformation
+    (a permutation/weighting over local neighbors), and then applies a depthwise
+    separable convolution over the transformed local neighborhood features.
+
+    - in_channels: per-point input feature dimension F_in (0 means only geometry)
+    - out_channels: output feature dimension
+    - dim: spatial dimension of positions (D = 3 for XYZ)
+    - kernel_size: number of neighbors (K) to aggregate per point
+    - dilation: sampling stride over the sorted neighbors (enlarges receptive field)
+    """
 
     def __init__(self, in_channels: int, out_channels: int, dim: int = 3,
                  kernel_size: int = 32, hidden_channels: Optional[int] = None,
@@ -80,12 +93,24 @@ class XConv(torch.nn.Module):
         )
 
     def forward(self, x: Optional[Tensor], pos: Tensor):
-        """
+        """Forward pass.
+
         Args:
-            x: (B, N, F_in): Node features.
-            pos: (B, N, D): Node positions.
+            x: (B, N, F_in) per-point features (can be None for geometry-only).
+            pos: (B, N, D) point coordinates.
+
         Returns:
-            (B, N, F_out): Transformed node features.
+            (B, N, F_out) transformed per-point features.
+
+        Steps:
+            1) Build k-NN graph with top-k on pairwise distances.
+            2) Compute relative offsets d = pos_i - pos_j and map them via an MLP
+               to produce a local descriptor x_star.
+            3) If features exist, gather neighbor features and concatenate with
+               x_star (geometry descriptor).
+            4) Learn an X-transformation (KxK) from offsets and apply it to the
+               local tensor (permute / reweight neighbors).
+            5) Apply depthwise separable 1D convolution to aggregate to F_out.
         """
         B, N, D = pos.size()
 
@@ -101,17 +126,21 @@ class XConv(torch.nn.Module):
         pos_j = torch.gather(pos_j, 2, knn_idx[:, :, :, None].expand(-1, -1, -1, D))
         d = pos_i - pos_j  # (B, N, K, D)
 
+        # Map relative offsets to a learned local descriptor (geometry encoding)
         x_star = self.mlp1(d.reshape(B * N * self.kernel_size, -1)).reshape(B, N, self.kernel_size, -1)  # (B, N, K, C_delta)
         if x is not None:
             x = x[:, None, :, :].repeat(1, N, 1, 1)  # (B, N, 1, F_in)
             x = torch.gather(x, 2, knn_idx[:, :, :, None].expand(-1, -1, -1, self.in_channels))
+            # Concatenate geometry descriptor and gathered neighbor features
             x_star = torch.cat([x_star, x], dim=-1)  # (B, N, K, C_delta + F_in)
 
         x_star = x_star.reshape(B * N, self.kernel_size, -1)
         x_star = x_star.transpose(1, 2).contiguous()  # (B * N, C_delta + C_in, K)
 
+        # Learn an X-transformation (KxK) from relative offsets
         transform_matrix = self.mlp2(d.reshape(B * N, self.kernel_size * D))  # (B * N, K, K)
 
+        # Apply the X-transformation to reorder / reweight neighbors
         x_transformed = torch.matmul(x_star, transform_matrix)  # (B * N, C_delta + C_in, K)
 
         out = self.conv(x_transformed)  # (B * N, C_out)
@@ -120,10 +149,24 @@ class XConv(torch.nn.Module):
 
 
 class PointCNNEncoder(torch.nn.Module):
+    """Hierarchical PointCNN encoder producing Gaussian latent (mean, logvar).
+
+    Architecture:
+      - 4 stacked XConv blocks with increasing channels (48, 96, 192, 384),
+        progressively expanding receptive fields (via K and dilation).
+      - Random point subsampling between blocks for hierarchical aggregation.
+      - Global feature by average pooling over points, then 2-layer MLP and a
+        linear head that outputs concatenated [mean, logvar] of size ``zdim``.
+
+    Notes:
+      - The first XConv expects a 1D per-point feature (e.g., an id scalar).
+      - Positions ``pos`` are always (B, N, 3) and drive the neighborhood graph.
+    """
     def __init__(self, zdim, input_dim=3):
         super().__init__()
         assert input_dim == 3, "Only 3D point clouds are supported."
-        self.conv1 = XConv(0, 48, dim=3, kernel_size=8, hidden_channels=32)
+        # Accept per-point feature x (e.g., 1D id feature) at the first layer
+        self.conv1 = XConv(1, 48, dim=3, kernel_size=8, hidden_channels=32)
         self.conv2 = XConv(48, 96, dim=3, kernel_size=12, hidden_channels=64,
                            dilation=2)
         self.conv3 = XConv(96, 192, dim=3, kernel_size=16, hidden_channels=128,
@@ -135,15 +178,29 @@ class PointCNNEncoder(torch.nn.Module):
         self.lin2 = L(256, 128)
         self.lin3 = L(128, zdim * 2)
 
-    def forward(self, pos):
-        x = F.relu(self.conv1(None, pos))
+    def forward(self, pos, x: Optional[Tensor] = None):
+        """Encode a point set into a Gaussian latent.
 
+        Args:
+            pos: (B, N, 3) positions.
+            x:   (B, N, 1) scalar per-point features (e.g., semantic id in [0,1]).
+
+        Returns:
+            m, v: (B, zdim) mean and log-variance.
+        """
+        if x is None:
+            raise ValueError('PointCNNEncoder expects per-point feature x (e.g., id feature) of shape (B,N,1).')
+        # First XConv mixes geometry with the provided scalar feature
+        x = F.relu(self.conv1(x, pos))
+
+        # Random subsampling to reduce points (simple hierarchical pooling)
         randidx = torch.randperm(x.size(1))[:x.size(1) // 2]
         x = x[:, randidx, :]
         pos = pos[:, randidx, :]
 
         x = F.relu(self.conv2(x, pos))
 
+        # Further subsampling before deeper blocks
         randidx = torch.randperm(x.size(1))[:x.size(1) // 2]
         x = x[:, randidx, :]
         pos = pos[:, randidx, :]
@@ -151,6 +208,7 @@ class PointCNNEncoder(torch.nn.Module):
         x = F.relu(self.conv3(x, pos))
         x = F.relu(self.conv4(x, pos))
 
+        # Global average pooling over points → shape descriptor (B, C)
         x = x.mean(dim=1)  # (B, C)
 
         x = F.relu(self.lin1(x))
